@@ -149,7 +149,10 @@ void ArmDTPlatform::getUTCTimeOfDay (clock_sec_t *secs, clock_nsec_t *nsecs)
   int64_t wall = (int64_t)counter;
   if (gRTCReadOnly && gRTCLock != nullptr) {
     IOLockLock (gRTCLock);
-    wall += gRTCOffset;
+    // Checked arithmetic: the RELEASE reference kernel links no sanitizer runtime for the signed-overflow checks.
+    if (__builtin_add_overflow (wall, gRTCOffset, &wall)) {
+      wall = 0;
+    }
     IOLockUnlock (gRTCLock);
   }
   if (wall > 0) {
@@ -175,10 +178,13 @@ void ArmDTPlatform::setUTCTimeOfDay (clock_sec_t secs, clock_nsec_t nsecs)
   // One-second resolution, as the counter has. A set within a second of the
   // current offset (the restore below sets the calendar from it) changes
   // nothing and writes nothing.
-  int64_t offset = (int64_t)secs - (int64_t)counter;
+  int64_t offset;
+  if (__builtin_sub_overflow ((int64_t)secs, (int64_t)counter, &offset)) {
+    return;
+  }
   IOLockLock (gRTCLock);
-  int64_t delta = offset - gRTCOffset;
-  bool changed = delta > 1 || delta < -1;
+  int64_t delta;
+  bool changed = __builtin_sub_overflow (offset, gRTCOffset, &delta) || delta > 1 || delta < -1;
   if (changed) {
     gRTCOffset = offset;
   }
