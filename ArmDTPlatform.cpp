@@ -48,6 +48,12 @@ volatile uint32_t armdt_platform_device_count = 0;
 // [1] calendar reads; [2] offset restores; [3] offsets handed to the store;
 // [4] last store result.
 volatile int32_t armdt_platform_rtc_stats[5] = {};
+// Counted through unsigned arithmetic: the development kernel's -fsanitize=signed-integer-overflow would otherwise call a handler
+// the RELEASE reference kernel does not link.
+static inline void rtcCount (unsigned index)
+{
+  armdt_platform_rtc_stats[index] = (int32_t)((uint32_t)armdt_platform_rtc_stats[index] + 1u);
+}
 // The kernel's offset store on the Data volume (kern_exec.c with the owner
 // Data mount). A static kernel link needs a definition, so this weak one
 // stands in when the kernel has no store.
@@ -145,7 +151,7 @@ void ArmDTPlatform::getUTCTimeOfDay (clock_sec_t *secs, clock_nsec_t *nsecs)
   if (counter == 0) {
     return;
   }
-  armdt_platform_rtc_stats[1] = armdt_platform_rtc_stats[1] + 1;
+  rtcCount (1);
   int64_t wall = (int64_t)counter;
   if (gRTCReadOnly && gRTCLock != nullptr) {
     IOLockLock (gRTCLock);
@@ -191,7 +197,7 @@ void ArmDTPlatform::setUTCTimeOfDay (clock_sec_t secs, clock_nsec_t nsecs)
   bool store = changed && gRTCOffsetRestored;
   IOLockUnlock (gRTCLock);
   if (store) {
-    armdt_platform_rtc_stats[3] = armdt_platform_rtc_stats[3] + 1;
+    rtcCount (3);
     armdt_platform_rtc_stats[4] = native_rtc_offset_store (offset);
   }
 }
@@ -214,11 +220,12 @@ extern "C" int armdt_rtc_restore (int found, int64_t offset, clock_sec_t *wall)
   }
   gRTCOffsetRestored = true;
   IOLockUnlock (gRTCLock);
-  armdt_platform_rtc_stats[2] = armdt_platform_rtc_stats[2] + 1;
-  if (!apply || (int64_t)counter + offset <= 0) {
+  rtcCount (2);
+  int64_t sum;
+  if (!apply || __builtin_add_overflow ((int64_t)counter, offset, &sum) || sum <= 0) {
     return 0;
   }
-  *wall = (clock_sec_t)((int64_t)counter + offset);
+  *wall = (clock_sec_t)sum;
   return 1;
 }
 
