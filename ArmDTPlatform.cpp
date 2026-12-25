@@ -22,7 +22,10 @@
 // clock as counter + offset, and the kernel keeps the offset on the Data
 // volume, as Android's time_daemon keeps it under /data/vendor/time:
 // armdt_rtc_restore() takes it once the volume is mounted, and every calendar
-// set hands a changed offset to native_rtc_offset_store().
+// set hands a changed offset to native_rtc_offset_store(). A reading of the
+// counter can be wrong (seen: its lowest byte alone), and an offset made from
+// one puts every later start far ahead. So an offset is taken only while the
+// counter has gone on with the uptime since the restore.
 
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -32,6 +35,7 @@
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSIterator.h>
+#include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 
@@ -80,7 +84,27 @@ bool gRTCWaited;
 bool gRTCReadOnly;
 bool gRTCOffsetRestored;
 int64_t gRTCOffset;
+// The counter and the uptime at the restore; a counter of 0 is no reading.
+uint64_t gRTCFirstCounter;
+uint64_t gRTCFirstUptime;
 IOLock *gRTCLock;
+
+// Seconds since the start, sleep included, as the counter counts them.
+uint64_t uptimeSeconds (void)
+{
+  uint64_t nanoseconds = 0;
+  absolutetime_to_nanoseconds (mach_continuous_time (), &nanoseconds);
+  return nanoseconds / NSEC_PER_SEC;
+}
+
+// Whether a counter that read first is now where elapsed seconds take it. Two
+// whole seconds of rounding, and 0.1 % for the difference of the two clocks.
+__attribute__((no_sanitize("integer")))
+bool counterWentOn (uint64_t first, uint64_t now, uint64_t elapsed)
+{
+  uint64_t expected = first + elapsed, slack = 2 + elapsed / 1000;
+  return now + slack >= expected && now <= expected + slack;
+}
 
 // The published IORTC driver. Only the first call may wait, and only when the
 // device tree declares an RTC; later calls return what is published.
@@ -188,7 +212,16 @@ void ArmDTPlatform::setUTCTimeOfDay (clock_sec_t secs, clock_nsec_t nsecs)
   if (__builtin_sub_overflow ((int64_t)secs, (int64_t)counter, &offset)) {
     return;
   }
+  uint64_t uptime = uptimeSeconds ();
   IOLockLock (gRTCLock);
+  uint64_t first = gRTCFirstCounter, elapsed = uptime - gRTCFirstUptime;
+  if (first != 0 && !counterWentOn (first, counter, elapsed)) {
+    // The calendar has the new time; only the offset stays as it was.
+    IOLockUnlock (gRTCLock);
+    IOLog ("ArmDTPlatform: the RTC counter read %llu, %llu s later %llu: offset not taken\n",
+        (unsigned long long)first, (unsigned long long)elapsed, (unsigned long long)counter);
+    return;
+  }
   int64_t delta;
   bool changed = __builtin_sub_overflow (offset, gRTCOffset, &delta) || delta > 1 || delta < -1;
   if (changed) {
@@ -205,6 +238,7 @@ void ArmDTPlatform::setUTCTimeOfDay (clock_sec_t secs, clock_nsec_t nsecs)
 // The kernel calls this once the Data volume is mounted: found says whether it
 // read a saved offset. Returns 1 with the wall clock in *wall when the calendar
 // should be set from the restored offset, 0 when there is nothing to change.
+// It may call again with another offset; the last one counts.
 // From here on every changed offset is handed to native_rtc_offset_store().
 extern "C" int armdt_rtc_restore (int found, int64_t offset, clock_sec_t *wall)
 {
@@ -213,7 +247,10 @@ extern "C" int armdt_rtc_restore (int found, int64_t offset, clock_sec_t *wall)
     return 0;
   }
   clock_sec_t counter = rtcCounter (true, nullptr);
+  uint64_t uptime = uptimeSeconds ();
   IOLockLock (gRTCLock);
+  gRTCFirstCounter = counter;
+  gRTCFirstUptime = uptime;
   bool apply = found && gRTCReadOnly && counter != 0;
   if (apply) {
     gRTCOffset = offset;
